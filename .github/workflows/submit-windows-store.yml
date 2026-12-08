@@ -1,0 +1,194 @@
+name: Submit Windows Store Package
+
+# Sends the .appx that build-windows-store.yml published to a GitHub Release on to the
+# Microsoft Store, through the Store submission API, so a release never has to be uploaded
+# from a slow connection. Dispatched by hand only, never by a push or a pull request.
+#
+# Two steps, so a person always approves what goes to certification:
+#   1. MODE=prepare  creates a draft submission (a copy of the live one), adds the package,
+#                    sets "What's new in this version" and stops. The draft is visible in
+#                    Partner Center and changes nothing for users.
+#   2. MODE=commit   sends that draft to certification. Nothing is uploaded again.
+#
+# Requires an Entra ID application associated with the Partner Center account (Account
+# settings > User management > Microsoft Entra applications, role Manager), stored as the
+# `production` environment secrets STORE_TENANT_ID, STORE_CLIENT_ID and STORE_CLIENT_SECRET.
+on:
+  workflow_dispatch:
+    inputs:
+      MODE:
+        description: 'prepare = draft only; commit = send the pending draft to certification'
+        required: true
+        default: 'prepare'
+        type: choice
+        options:
+          - 'prepare'
+          - 'commit'
+      RELEASE_TAG:
+        description: 'GitHub Release holding the .appx (prepare only), e.g. v4.5.6-r2'
+        required: false
+        default: ''
+        type: string
+      RELEASE_NOTES_FR:
+        description: "What's new, for French listings (prepare only)"
+        required: false
+        default: ''
+        type: string
+      RELEASE_NOTES_EN:
+        description: "What's new, for every other listing (prepare only)"
+        required: false
+        default: ''
+        type: string
+      REPLACE_PENDING_DRAFT:
+        description: 'prepare only: delete an existing pending draft first (it is lost)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
+
+env:
+  STORE_APP_ID: 9PBRBQ34R86V
+  API: https://manage.devcenter.microsoft.com/v1.0/my/applications/9PBRBQ34R86V
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    # Same environment as the build: secrets are scoped to it, not to the repository.
+    environment: production
+    steps:
+      - name: Get a Store API token
+        env:
+          STORE_TENANT_ID: ${{ secrets.STORE_TENANT_ID }}
+          STORE_CLIENT_ID: ${{ secrets.STORE_CLIENT_ID }}
+          STORE_CLIENT_SECRET: ${{ secrets.STORE_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          for name in STORE_TENANT_ID STORE_CLIENT_ID STORE_CLIENT_SECRET; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is missing. Add the Entra ID app's values as secrets of the production environment."
+              exit 1
+            fi
+          done
+          token=$(curl -sS --fail-with-body -X POST \
+            "https://login.microsoftonline.com/$STORE_TENANT_ID/oauth2/token" \
+            --data-urlencode grant_type=client_credentials \
+            --data-urlencode "client_id=$STORE_CLIENT_ID" \
+            --data-urlencode "client_secret=$STORE_CLIENT_SECRET" \
+            --data-urlencode resource=https://manage.devcenter.microsoft.com | jq -r .access_token)
+          echo "::add-mask::$token"
+          echo "STORE_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Read the app's current state
+        run: |
+          set -euo pipefail
+          curl -sS --fail-with-body -H "Authorization: Bearer $STORE_TOKEN" "$API" > app.json
+          jq '{id, primaryName, lastPublishedApplicationSubmission, pendingApplicationSubmission}' app.json
+
+      - name: Prepare a draft submission
+        if: inputs.MODE == 'prepare'
+        env:
+          RELEASE_TAG: ${{ inputs.RELEASE_TAG }}
+          NOTES_FR: ${{ inputs.RELEASE_NOTES_FR }}
+          NOTES_EN: ${{ inputs.RELEASE_NOTES_EN }}
+          REPLACE_PENDING_DRAFT: ${{ inputs.REPLACE_PENDING_DRAFT }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=(-H "Authorization: Bearer $STORE_TOKEN")
+          if [ -z "$RELEASE_TAG" ]; then echo "::error::RELEASE_TAG is required to prepare."; exit 1; fi
+
+          pending=$(jq -r '.pendingApplicationSubmission.id // empty' app.json)
+          if [ -n "$pending" ]; then
+            if [ "$REPLACE_PENDING_DRAFT" != "true" ]; then
+              echo "::error::A draft submission ($pending) already exists. Finish or delete it in Partner Center, or rerun with REPLACE_PENDING_DRAFT=true."
+              exit 1
+            fi
+            echo "Deleting pending draft $pending"
+            curl -sS --fail-with-body -X DELETE "${auth[@]}" "$API/submissions/$pending"
+          fi
+
+          mkdir -p pkg
+          gh release download "$RELEASE_TAG" --pattern '*.appx' --pattern '*.appx.sha256' --dir pkg
+          appx=$(ls pkg/*.appx | head -n 1)
+          expected=$(tr -d '\r\n ' < "$appx.sha256" | tr 'A-F' 'a-f')
+          actual=$(sha256sum "$appx" | cut -d' ' -f1)
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::SHA256 mismatch for $appx ($actual, release says $expected)."
+            exit 1
+          fi
+          name=$(basename "$appx")
+          echo "Package: $name ($(stat -c %s "$appx") bytes, sha256 $actual)"
+          (cd pkg && zip -q -0 ../submission.zip "$name")
+
+          curl -sS --fail-with-body -X POST "${auth[@]}" -H 'Content-Length: 0' "$API/submissions" > submission.json
+          id=$(jq -r .id submission.json)
+          upload_url=$(jq -r .fileUploadUrl submission.json)
+          echo "SUBMISSION_ID=$id" >> "$GITHUB_ENV"
+          echo "Created draft submission $id"
+          jq -r '.listings | keys[]' submission.json | sed 's/^/Listing: /'
+
+          # Add the package next to the existing ones (the Store serves the highest version),
+          # and set "What's new" per listing language: French notes for fr-*, English elsewhere.
+          jq --arg name "$name" --arg fr "$NOTES_FR" --arg en "$NOTES_EN" '
+            .applicationPackages += [{fileName: $name, fileStatus: "PendingUpload",
+                                      minimumDirectXVersion: "None", minimumSystemRam: "None"}]
+            | .listings |= with_entries(
+                (if (.key | ascii_downcase | startswith("fr")) then $fr else $en end) as $notes
+                | if $notes != "" then .value.baseListing.releaseNotes = $notes else . end)
+          ' submission.json > updated.json
+
+          curl -sS --fail-with-body -X PUT "${auth[@]}" -H 'Content-Type: application/json' \
+            --data-binary @updated.json "$API/submissions/$id" > /dev/null
+
+          echo "Uploading submission.zip ($(stat -c %s submission.zip) bytes)"
+          curl -sS --fail-with-body -X PUT -H 'x-ms-blob-type: BlockBlob' -H 'x-ms-version: 2019-12-12' \
+            --upload-file submission.zip "$upload_url"
+
+          curl -sS --fail-with-body "${auth[@]}" "$API/submissions/$id" > check.json
+          {
+            echo "### Draft submission ready: $id"
+            echo
+            echo "Nothing has been sent to certification. Run this workflow with MODE=commit to send it."
+            echo
+            echo "| Package | Status |"
+            echo "|---|---|"
+            jq -r '.applicationPackages[] | "| \(.fileName) \(.version // "") | \(.fileStatus) |"' check.json
+            echo
+            echo "| Listing | What's new |"
+            echo "|---|---|"
+            jq -r '.listings | to_entries[] | "| \(.key) | \(.value.baseListing.releaseNotes // "") |"' check.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Send the pending draft to certification
+        if: inputs.MODE == 'commit'
+        run: |
+          set -euo pipefail
+          auth=(-H "Authorization: Bearer $STORE_TOKEN")
+          id=$(jq -r '.pendingApplicationSubmission.id // empty' app.json)
+          if [ -z "$id" ]; then echo "::error::No pending draft to commit. Run MODE=prepare first."; exit 1; fi
+          curl -sS --fail-with-body -X POST "${auth[@]}" -H 'Content-Length: 0' "$API/submissions/$id/commit"
+          echo
+          for i in $(seq 1 60); do
+            status=$(curl -sS --fail-with-body "${auth[@]}" "$API/submissions/$id/status")
+            state=$(jq -r .status <<<"$status")
+            echo "[$i] $state"
+            case "$state" in
+              CommitStarted) sleep 20 ;;
+              CommitFailed)
+                jq . <<<"$status"
+                echo "::error::Partner Center refused the submission. Errors are listed above."
+                exit 1 ;;
+              *) break ;;
+            esac
+          done
+          {
+            echo "### Submission $id: $state"
+            echo
+            echo "Certification usually takes up to 3 business days. Follow it in Partner Center."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
