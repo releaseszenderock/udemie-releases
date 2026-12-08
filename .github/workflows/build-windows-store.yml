@@ -57,7 +57,56 @@ env:
   RELEASE_TAG: ${{ inputs.RELEASE_TAG || inputs.SOURCE_REF }}
 
 jobs:
+  # The small LGPL ffmpeg Udemie ships on Windows (udemie/scripts/ffmpeg-minimal/README.md):
+  # ~25 MB installed instead of ~197 MB for the full yt-dlp build. Cross-compiled once per
+  # change to the build script or component list, then reused from the Actions cache (not
+  # artifacts: their storage quota is the reason releases go to GitHub Releases).
+  build-ffmpeg:
+    runs-on: ubuntu-24.04
+    environment: production
+    outputs:
+      cache-key: ${{ steps.key.outputs.key }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: zenderock/udemie
+          ref: ${{ inputs.SOURCE_REF }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Cache key
+        id: key
+        run: echo "key=ffmpeg-minimal-win64-${{ hashFiles('udemie/scripts/ffmpeg-minimal/**') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore a previous build
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ffmpeg-minimal
+          key: ${{ steps.key.outputs.key }}
+          enableCrossOsArchive: true
+
+      - name: Build ffmpeg (mingw-w64) and the samples the Windows job verifies it with
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          # ffmpeg from Ubuntu has the encoders needed to CREATE the samples; it is not shipped.
+          sudo apt-get install -y -qq mingw-w64 nasm ffmpeg
+          udemie/scripts/ffmpeg-minimal/build.sh win64 ffmpeg-minimal/bin
+          udemie/scripts/ffmpeg-minimal/make-test-media.sh "$(command -v ffmpeg)" ffmpeg-minimal/media
+          ls -la ffmpeg-minimal/bin ffmpeg-minimal/media
+
+      - name: Save the build
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ffmpeg-minimal
+          key: ${{ steps.key.outputs.key }}
+          enableCrossOsArchive: true
+
   build-msix:
+    needs: build-ffmpeg
     runs-on: windows-latest
     # Required for the R2 upload: the R2_* secrets are scoped to this environment, not to
     # the repository. Without it they resolve empty and the upload step fails the release.
@@ -95,12 +144,31 @@ jobs:
       - name: Install dependencies
         run: npm ci
       
+      - name: Restore the small ffmpeg
+        uses: actions/cache/restore@v4
+        with:
+          path: ffmpeg-minimal
+          key: ${{ needs.build-ffmpeg.outputs.cache-key }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+
       - name: Setup binaries
         run: npm run setup-binaries
         env:
           # Authenticated calls to api.github.com are capped per repository; unauthenticated
           # ones are capped per runner IP, which is shared with every other tenant.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Ship the small ffmpeg built above instead of downloading the full one.
+          UDEMIE_FFMPEG_DIR: ${{ github.workspace }}\ffmpeg-minimal\bin
+
+      # Every way the app uses ffmpeg (yt-dlp merge, HLS fixup, subtitles to .srt, thumbnails,
+      # silence detection), run on Windows with the exact binaries about to be packaged.
+      - name: Verify the bundled ffmpeg does everything the app asks of it
+        shell: bash
+        timeout-minutes: 10
+        env:
+          PYTHON: python
+        run: scripts/ffmpeg-minimal/verify.sh bin ../ffmpeg-minimal/media bin/yt-dlp.exe
 
       - name: Verify bundled media binaries before packaging
         shell: pwsh
@@ -110,14 +178,16 @@ jobs:
               throw "Missing .\bin\$exe. Run npm run setup-binaries before packaging."
             }
           }
-          # ffmpeg is GPL: shipping the binary without its licence is a compliance breach.
+          # ffmpeg's licence (LGPL) must ship with the binary: missing it is a compliance breach.
           if (!(Test-Path -LiteralPath ".\bin\FFMPEG-LICENSE.txt")) {
             throw "Missing .\bin\FFMPEG-LICENSE.txt. See THIRD-PARTY-LICENSES.md."
           }
-          # ffmpeg here is the shared build: without its sibling DLLs the exe cannot start,
-          # and the failure would only surface on a user's machine mid-download.
           & ".\bin\ffmpeg.exe" -version | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg.exe failed to run." }
+          # The full shared build's DLLs (~170 MB) must not ride along with the small ffmpeg.
+          $stale = Get-ChildItem ".\bin" -Filter "*.dll"
+          if ($stale) { throw "Unexpected DLLs in .\bin: $($stale.Name -join ', ')" }
+          Get-ChildItem ".\bin" | ForEach-Object { Write-Host ("{0,-24} {1,8:N1} MB" -f $_.Name, ($_.Length / 1MB)) }
         
       - name: Generate code signing certificate for MSIX
         shell: pwsh

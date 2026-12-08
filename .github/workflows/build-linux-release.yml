@@ -184,6 +184,10 @@ jobs:
             ls "$L"/dri/*_dri.so >/dev/null || { echo "::error::snap lacks Mesa DRI drivers (software rendering)"; exit 1; }
             grep -q "LIBGL_DRIVERS_PATH=" "$SNAP/snap/local/launcher.sh" || { echo "::error::launcher does not point Mesa at its drivers"; exit 1; }
             grep -q "PULSE_SERVER=" "$SNAP/snap/local/launcher.sh" || { echo "::error::launcher does not locate the PulseAudio socket"; exit 1; }
+            # Local crash dumps (main/crash): Crashpad needs its handler next to the binary and
+            # writes under the app data folder, which the confined app owns.
+            test -x "$SNAP/chrome_crashpad_handler" || echo "::warning::snap lacks chrome_crashpad_handler (no native crash dumps; unclean exits still reported)"
+            mkdir -p "$SNAP_USER_DATA/.config/udemie/Crashpad" && test -w "$SNAP_USER_DATA/.config/udemie/Crashpad" || echo "::warning::snap cannot write its Crashpad folder"
           '
           targets="$(snap run --shell udemie -c '"$SNAP/resources/bin/yt-dlp" --list-impersonate-targets')"
           awk 'tolower($0) ~ /^[[:space:]]*chrome/ && tolower($0) !~ /unavailable/ { ok = 1 } END { exit !ok }' <<< "$targets" \
