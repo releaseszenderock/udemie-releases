@@ -462,7 +462,16 @@ jobs:
           if ($releaseExists) {
             gh release upload $tag @assetPaths --clobber
           } else {
-            gh release create $tag @assetPaths --title $title --notes-file $notesPath --prerelease --target $env:GITHUB_SHA
+            # A version tag (v4.5.10) becomes a normal release and the repository's "latest",
+            # which udemie.study reads for its version and download links. Anything else
+            # (temp builds, a branch or SHA, v4.5.6-rebuild) stays a pre-release so it never
+            # takes "latest". When the other platform's job created the release first,
+            # the branch above only uploads and leaves its status as it is.
+            if ($tag -match '^v\d+\.\d+\.\d+$') {
+              gh release create $tag @assetPaths --title $title --notes-file $notesPath --latest --target $env:GITHUB_SHA
+            } else {
+              gh release create $tag @assetPaths --title $title --notes-file $notesPath --prerelease --target $env:GITHUB_SHA
+            }
           }
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
