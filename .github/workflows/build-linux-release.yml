@@ -301,6 +301,15 @@ jobs:
             exit 1
           fi
 
+          # The What's New copy as whats-new.json, which udemie.study turns into its changelog
+          # entry. Only a version tag whose RELEASE_NOTES match gets one; a failure here only
+          # warns, because the site keeps its hand-written entry without it.
+          if node scripts/export-whats-new.mjs "$tag" out/make/whats-new.json; then
+            if [ -f out/make/whats-new.json ]; then assets+=(out/make/whats-new.json); fi
+          else
+            echo "::warning::What's New could not be exported; the release goes out without whats-new.json."
+          fi
+
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber
           else

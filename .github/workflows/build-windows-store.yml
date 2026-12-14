@@ -449,6 +449,17 @@ jobs:
             throw "No release assets found. Expected AppX, EXE, ZIP, SHA256, or certificate outputs."
           }
 
+          # The What's New copy as whats-new.json, which udemie.study turns into its changelog
+          # entry. Only a version tag whose RELEASE_NOTES match gets one; a failure here only
+          # warns, because the site keeps its hand-written entry without it.
+          node scripts/export-whats-new.mjs $tag out/make/whats-new.json
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::warning::What's New could not be exported; the release goes out without whats-new.json."
+            $global:LASTEXITCODE = 0
+          } elseif (Test-Path -LiteralPath ".\out\make\whats-new.json") {
+            $assets += Get-Item -LiteralPath ".\out\make\whats-new.json"
+          }
+
           $assetPaths = $assets | ForEach-Object { $_.FullName }
 
           $releaseExists = $false
