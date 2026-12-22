@@ -276,11 +276,41 @@ jobs:
           Write-Host "::warning title=Store helper missing::$message"
           "### Store helper missing`n`n$message" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
+      # Protected (Widevine) Udemy lessons play only in a VMP-signed app on Windows
+      # (udemie/docs/protected-udemy-lessons.md). Signing is done by forge's postPackage hook
+      # (udemie/src/build/vmpSigning.ts) when UDEMIE_VMP_SIGN=1. Without the castlabs EVS secrets
+      # the build still succeeds, with a warning: that package cannot play protected lessons.
+      - name: Prepare Widevine VMP signing (castlabs EVS)
+        id: evs
+        shell: pwsh
+        env:
+          EVS_ACCOUNT_NAME: ${{ secrets.EVS_ACCOUNT_NAME }}
+          EVS_PASSWD: ${{ secrets.EVS_PASSWD }}
+        run: |
+          if (-not $env:EVS_ACCOUNT_NAME -or -not $env:EVS_PASSWD) {
+            $message = "EVS_ACCOUNT_NAME / EVS_PASSWD are not set. This package is not VMP-signed, so it does not offer to play protected Udemy lessons."
+            Write-Host "::warning title=No Widevine VMP signature::$message"
+            "### No Widevine VMP signature`n`n$message" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "enabled=0" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          python -m pip install --upgrade castlabs-evs
+          if ($LASTEXITCODE -ne 0) { throw "Could not install castlabs-evs." }
+          # castlabs_evs reads EVS_ACCOUNT_NAME / EVS_PASSWD from the environment; EVS_NO_ASK makes
+          # it fail instead of prompting. Same setup as Zen Browser's release signing (zen-browser/desktop#17512).
+          $env:EVS_NO_ASK = "1"
+          python -m castlabs_evs.account reauth
+          if ($LASTEXITCODE -ne 0) { throw "Could not sign in to castlabs EVS." }
+          "enabled=1" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Build MSIX package
         run: npm run make -- --platform=win32
         env:
           # Ajoutez vos secrets si nécessaire
           LICENSE_SECRET: ${{ secrets.LICENSE_SECRET }}
+          UDEMIE_VMP_SIGN: ${{ steps.evs.outputs.enabled }}
+          PYTHON: python
+          EVS_NO_ASK: '1'
       
       - name: Validate Windows Store package
         shell: pwsh
